@@ -140,6 +140,9 @@ func validateRuntimePayloadForVersion(root, expectedVersion string) error {
 		extension := strings.ToLower(filepath.Ext(clean))
 		switch extension {
 		case ".exe", ".msi", ".bat", ".cmd", ".ps1", ".vbs", ".js":
+			if clean == "compatibility/tools/KeeperLoader.PackageInspector.exe" {
+				break
+			}
 			return fmt.Errorf("runtime payload contains blocked file type %q", extension)
 		}
 		expected[clean] = strings.ToLower(fields[0])
@@ -171,14 +174,17 @@ func validateRuntimePayloadForVersion(root, expectedVersion string) error {
 }
 
 func enableLoader(game *GameInfo) (string, error) {
+	if compatibilityEnabled(game) {
+		return "", errors.New("restore native mode before updating the game-local runtime; external packages and configuration will be preserved")
+	}
 	if !game.Supported {
 		return "", errors.New(game.Reason)
 	}
 	if err := assertGameStopped(game); err != nil {
 		return "", err
 	}
-	if game.Architecture != "x64" {
-		return "", errors.New("KeeperLoader currently supports only the x64 Steam build of Graveyard Keeper")
+	if proxyHash(game.Architecture) == "" || (game.ExecutablePath != "" && executableArchitecture(game.ExecutablePath) != game.Architecture) {
+		return "", errors.New("rescan the game folder to select a supported x86 or x64 Mono executable")
 	}
 	payload, err := runtimePayloadRoot()
 	if err != nil {
@@ -190,7 +196,10 @@ func enableLoader(game *GameInfo) (string, error) {
 	apiBuild := filepath.Join(payload, "KeeperLoader", "core", "KeeperLoader.API.dll")
 	bootstrapBuild := filepath.Join(payload, "KeeperLoader", "core", "KeeperLoader.Bootstrap.dll")
 	runtimeBuild := filepath.Join(payload, "KeeperLoader", "core", "KeeperLoader.Runtime.dll")
-	proxy := filepath.Join(payload, "winhttp.dll")
+	proxy, err := matchingProxy(payload, game.Architecture)
+	if err != nil {
+		return "", err
+	}
 	configSource := filepath.Join(payload, "doorstop_config.ini")
 
 	loader := filepath.Join(game.GameDirectory, "KeeperLoader")
@@ -240,7 +249,7 @@ func enableLoader(game *GameInfo) (string, error) {
 			return "", err
 		}
 	}
-	if err = copyFile(proxy, filepath.Join(game.GameDirectory, "winhttp.dll")); err != nil {
+	if err = installProxy(proxy, installedProxy(game), game.Architecture); err != nil {
 		return "", err
 	}
 	config, err := os.ReadFile(configSource)
@@ -268,6 +277,9 @@ func enableLoader(game *GameInfo) (string, error) {
 }
 
 func disableLoader(game *GameInfo) (string, error) {
+	if compatibilityOwned(game) {
+		return "", errors.New("remove BepInEx compatibility through Manage mods first; refusing to leave an orphaned runtime or delete external configuration")
+	}
 	if err := assertGameStopped(game); err != nil {
 		return "", err
 	}

@@ -54,6 +54,7 @@ func main() {
 	if handleManagerUpdateMode() {
 		return
 	}
+	if openDesktop() { return }
 	app := &application{model: &gameListModel{}}
 	var scanButton, addButton, managerUpdateButton, enableButton, disableButton, manageButton, savesButton, launchButton *walk.PushButton
 	window := MainWindow{
@@ -64,11 +65,12 @@ func main() {
 		Layout:   VBox{MarginsZero: false, Spacing: 8},
 		Children: []Widget{
 			Label{Text: "KeeperLoader for Graveyard Keeper", Font: Font{Family: "Segoe UI", PointSize: 16, Bold: true}},
-			Label{Text: "Install and manage KeeperLoader and native mods for Graveyard Keeper"},
+			Label{Text: "Manage KeeperLoader and BepInEx 5 mods for Graveyard Keeper"},
 			ListBox{AssignTo: &app.list, Model: app.model, MultiSelection: false, MinSize: Size{Height: 290}},
 			Composite{Layout: HBox{MarginsZero: true, Spacing: 7}, Children: []Widget{
 				PushButton{AssignTo: &scanButton, Text: "Scan Steam", OnClicked: func() { app.scanSteam() }},
 				PushButton{AssignTo: &addButton, Text: "Add game…", OnClicked: func() { app.addGame() }},
+				PushButton{Text: "Changelog", OnClicked: func() { showClassicChangelog(app.mw) }},
 				PushButton{AssignTo: &managerUpdateButton, Text: "Install manager update…", OnClicked: func() { app.installManagerUpdate() }},
 				HSpacer{},
 			}},
@@ -95,7 +97,17 @@ func main() {
 	} else {
 		app.model.reset(remembered)
 	}
-	app.mw.Starting().Once(func() { app.scanSteam() })
+	app.mw.Starting().Once(func() {
+		msg := confirmManagerStart()
+		if msg != "" {
+			app.appendLog(msg)
+		}
+		prior := msg != "" || fileExists(managerSettingsPath())
+		app.scanSteam()
+		if startupChangelog(prior, app.model.items) {
+			app.mw.Synchronize(func() { showClassicChangelog(app.mw) })
+		}
+	})
 	app.mw.Run()
 }
 
@@ -304,14 +316,16 @@ func (app *application) installManagerUpdate() {
 		}
 		return
 	}
+	if walk.MsgBox(app.mw, "Update manager", "Only use a trusted KeeperLoader release ZIP. Replace and restart the manager?", walk.MsgBoxYesNo|walk.MsgBoxIconQuestion) != walk.DlgCmdYes {
+		return
+	}
 	app.setBusy(true, "Validating manager update…")
-	newVersion, err := stageManagerUpdate(dialog.FilePath)
+	_, err = stageManagerUpdate(dialog.FilePath)
 	if err != nil {
 		app.setBusy(false, "Manager update rejected.")
 		walk.MsgBox(app.mw, "Manager update rejected", err.Error(), walk.MsgBoxIconError)
 		return
 	}
-	walk.MsgBox(app.mw, "Manager update ready", "KeeperLoader "+newVersion+" passed validation. The manager will close, replace itself, and restart. Installed games, mods, settings, state, backups, and saves will not be changed.", walk.MsgBoxIconInformation)
 	app.mw.Close()
 }
 
@@ -324,6 +338,75 @@ func showModManager(owner walk.Form, game *GameInfo) {
 	var status *walk.Label
 	var installButton, toggleButton, updateButton, restoreButton, uninstallButton, safeModeButton, packageButton, openButton, closeButton *walk.PushButton
 	refresh := func() { items, _ := installedMods(game); model.reset(items) }
+	chooseMod := func(current *InstalledMod) {
+		title := "Install a KeeperLoader or BepInEx 5 mod"
+		if current != nil {
+			title = "Choose an update for " + current.Name
+		}
+		picker := &walk.FileDialog{Title: title, Filter: modFileFilter}
+		ok, err := picker.ShowOpen(dlg)
+		if err != nil {
+			status.SetText(err.Error())
+			return
+		}
+		if !ok {
+			return
+		}
+		status.SetText("Checking file layout, plugin details and dependencies…")
+		approve := func(plugin pluginMetadata, previous *InstalledMod, activate bool) bool {
+			action := fmt.Sprintf("Install %s %s?", plugin.Name, plugin.Version)
+			if previous != nil {
+				action = fmt.Sprintf("Update %s from %s to %s?", previous.Name, previous.Version, plugin.Version)
+				if !previous.Enabled {
+					action += " It will stay disabled."
+				}
+			}
+			msg := action + "\r\n\r\nBepInEx 5  •  " + plugin.ID
+			if activate {
+				msg += "\r\n\r\nThis will enable bundled BepInEx 5.4.23.5 and any previously enabled plugins. See runtime/compatibility/NOTICE.txt for licences."
+			}
+			msg += "\r\n\r\nContinue only if you trust the publisher and the mod is for Graveyard Keeper. Plugins run with the game’s permissions."
+			answer := make(chan bool, 1)
+			dlg.Synchronize(func() {
+				dlg.SetEnabled(true)
+				ok := walk.MsgBox(dlg, "Confirm BepInEx mod", msg, walk.MsgBoxYesNo|walk.MsgBoxIconWarning|walk.MsgBoxDefButton2) == walk.DlgCmdYes
+				dlg.SetEnabled(false)
+				if ok {
+					status.SetText("Installing " + plugin.Name + "…")
+				}
+				answer <- ok
+			})
+			return <-answer
+		}
+		path := picker.FilePath
+		dlg.SetEnabled(false)
+		go func() {
+			mod, backup, err := importMod(game, path, current, approve)
+			dlg.Synchronize(func() {
+				dlg.SetEnabled(true)
+				if err == errImportCancelled {
+					status.SetText("Installation cancelled.")
+					return
+				}
+				if err != nil {
+					status.SetText("No mod installed. Check the selected file and its requirements.")
+					walk.MsgBox(dlg, "Cannot install mod", err.Error(), walk.MsgBoxIconError)
+					return
+				}
+				refresh()
+				result := fmt.Sprintf("%s %s installed.", mod.Name, mod.Version)
+				if backup != "" {
+					result += " Previous version backed up."
+				}
+				if !mod.Enabled {
+					result += " Still disabled."
+				} else if mod.Mode == bepMode {
+					result += " Start the game to load it. See BepInEx/LogOutput.log for errors."
+				}
+				status.SetText(result)
+			})
+		}()
+	}
 	decl := Dialog{
 		AssignTo: &dlg, Title: "KeeperLoader Mods — " + game.ProcessName, FixedSize: false,
 		Size: Size{Width: 900, Height: 540}, MinSize: Size{Width: 720, Height: 440},
@@ -331,33 +414,28 @@ func showModManager(owner walk.Form, game *GameInfo) {
 		Children: []Widget{
 			Label{Text: fmt.Sprintf("%s  |  game id: %s  |  Unity %s %s", game.ExecutableName, game.GameID, game.Backend, game.Architecture)},
 			ListBox{AssignTo: &list, Model: model, MinSize: Size{Height: 260}},
-			Label{Text: "Disable is reversible and preserves mod data. Uninstall permanently deletes that mod's files and data."},
+			Label{Text: "Close the game, then select Install Mod. Choose a ZIP, RAR or standalone BepInEx 5 DLL. KeeperLoader detects the format."},
 			Composite{Layout: HBox{MarginsZero: true, Spacing: 7}, Children: []Widget{
-				PushButton{AssignTo: &installButton, Text: "Install Mod ZIP…", OnClicked: func() {
-					fileDialog := &walk.FileDialog{Title: "Select a KeeperLoader mod package", Filter: "KeeperLoader mod package (*.zip)|*.zip"}
-					accepted, err := fileDialog.ShowOpen(dlg)
-					if err != nil || !accepted {
-						if err != nil {
-							status.SetText(err.Error())
-						}
-						return
-					}
-					status.SetText("Validating and installing package…")
-					dlg.SetEnabled(false)
-					mod, backup, installErr := installModPackage(game, fileDialog.FilePath)
-					dlg.SetEnabled(true)
-					if installErr != nil {
-						status.SetText(installErr.Error())
-						walk.MsgBox(dlg, "Mod package rejected", installErr.Error(), walk.MsgBoxIconError)
-						return
-					}
-					refresh()
-					message := fmt.Sprintf("%s %s installed.", mod.Name, mod.Version)
-					if backup != "" {
-						message += " Previous version backed up."
-					}
-					status.SetText(message)
+				PushButton{Text: "Enable / repair BepInEx 5…", OnClicked: func() {
+					if walk.MsgBox(dlg, "Optional compatibility runtime", "Enable the pinned official BepInEx 5.4.23.5 runtime?\r\n\r\nIts MIT licence and dependency licences are included under runtime/compatibility/NOTICE.txt. KeeperLoader-owned compatibility files will be refreshed. Other BepInEx installations will not be overwritten. Installed plugins and settings are preserved. Native packages remain unchanged.\r\n\r\nPlugins can modify the game or crash it; they are not sandboxed. This feature requires in-game testing.", walk.MsgBoxYesNo|walk.MsgBoxIconWarning) != walk.DlgCmdYes { return }
+					message, err := enableCompatibility(game)
+					if err != nil { walk.MsgBox(dlg, "Compatibility not enabled", err.Error(), walk.MsgBoxIconError); return }
+					refresh(); status.SetText(message)
 				}},
+				PushButton{Text: "Restore native mode", OnClicked: func() {
+					message, err := restoreNativeMode(game)
+					if err != nil { walk.MsgBox(dlg, "Native mode", err.Error(), walk.MsgBoxIconError); return }
+					refresh(); status.SetText(message)
+				}},
+				PushButton{Text: "Remove compatibility…", OnClicked: func() {
+					if walk.MsgBox(dlg, "Remove compatibility", "Return to native mode and archive the compatibility runtime? Uninstall external plugins first. Its configuration will be preserved in the game folder.", walk.MsgBoxYesNo|walk.MsgBoxIconWarning) != walk.DlgCmdYes { return }
+					message, err := removeCompatibility(game)
+					if err != nil { walk.MsgBox(dlg, "Compatibility not removed", err.Error(), walk.MsgBoxIconError); return }
+					refresh(); status.SetText(message)
+				}},
+			}},
+			Composite{Layout: HBox{MarginsZero: true, Spacing: 7}, Children: []Widget{
+				PushButton{AssignTo: &installButton, Text: "Install Mod…", OnClicked: func() { chooseMod(nil) }},
 				PushButton{AssignTo: &toggleButton, Text: "Enable / disable selected", OnClicked: func() {
 					index := list.CurrentIndex()
 					if index < 0 || index >= len(model.items) {
@@ -375,34 +453,13 @@ func showModManager(owner walk.Form, game *GameInfo) {
 				}},
 			}},
 			Composite{Layout: HBox{MarginsZero: true, Spacing: 7}, Children: []Widget{
-				PushButton{AssignTo: &updateButton, Text: "Update selected from ZIP…", OnClicked: func() {
+				PushButton{AssignTo: &updateButton, Text: "Update selected…", OnClicked: func() {
 					index := list.CurrentIndex()
 					if index < 0 || index >= len(model.items) {
 						walk.MsgBox(dlg, "No mod selected", "Select one installed mod first.", walk.MsgBoxIconInformation)
 						return
 					}
-					current := model.items[index]
-					title := "Select the newer package for " + current.Name
-					filter := "KeeperLoader mod package (*.zip)|*.zip"
-					fileDialog := &walk.FileDialog{Title: title, Filter: filter}
-					accepted, err := fileDialog.ShowOpen(dlg)
-					if err != nil || !accepted {
-						if err != nil {
-							status.SetText(err.Error())
-						}
-						return
-					}
-					status.SetText("Validating mod update…")
-					dlg.SetEnabled(false)
-					updated, backup, updateErr := updateModPackage(game, current, fileDialog.FilePath)
-					dlg.SetEnabled(true)
-					if updateErr != nil {
-						status.SetText(updateErr.Error())
-						walk.MsgBox(dlg, "Mod update rejected", updateErr.Error(), walk.MsgBoxIconError)
-						return
-					}
-					refresh()
-					status.SetText(fmt.Sprintf("%s updated from %s to %s. Previous version: %s", updated.Name, current.Version, updated.Version, backup))
+					chooseMod(model.items[index])
 				}},
 				PushButton{AssignTo: &restoreButton, Text: "Restore previous", OnClicked: func() {
 					index := list.CurrentIndex()
@@ -429,7 +486,9 @@ func showModManager(owner walk.Form, game *GameInfo) {
 						return
 					}
 					mod := model.items[index]
-					if walk.MsgBox(dlg, "Confirm permanent uninstall", "Permanently uninstall "+mod.Name+"?\r\n\r\nThe installed mod, its configuration, state, and backups will be deleted. Game saves are not touched.\r\n\r\nThis cannot be undone.", walk.MsgBoxYesNo|walk.MsgBoxIconWarning) != walk.DlgCmdYes {
+					prompt := "Permanently uninstall "+mod.Name+"?\r\n\r\nThe installed mod, its configuration, state, and backups will be deleted. Game saves are not touched.\r\n\r\nThis cannot be undone."
+					if mod.Mode == bepMode { prompt = "Uninstall " + mod.Name + "? Its package will be archived outside the plugin scan directory; configuration and backups will be preserved." }
+					if walk.MsgBox(dlg, "Confirm uninstall", prompt, walk.MsgBoxYesNo|walk.MsgBoxIconWarning) != walk.DlgCmdYes {
 						return
 					}
 					message, err := uninstallMod(game, mod)
@@ -544,4 +603,28 @@ func executableDirectory() string {
 		return "."
 	}
 	return filepath.Dir(path)
+}
+
+func showClassicChangelog(owner walk.Form) {
+	var text strings.Builder
+	for _, note := range releaseNotes() {
+		fmt.Fprintf(&text, "v%s   %s\r\n", note.Version, note.Title)
+		for _, line := range note.Changes {
+			fmt.Fprintf(&text, "  • %s\r\n", line)
+		}
+		text.WriteString("\r\n")
+	}
+	var dlg *walk.Dialog
+	var closeButton *walk.PushButton
+	window := Dialog{
+		AssignTo: &dlg, Title: "KeeperLoader changelog", Size: Size{Width: 680, Height: 510}, MinSize: Size{Width: 430, Height: 310},
+		CancelButton: &closeButton, Layout: VBox{Spacing: 8},
+		Children: []Widget{
+			TextEdit{Text: text.String(), ReadOnly: true, VScroll: true},
+			PushButton{AssignTo: &closeButton, Text: "Close", OnClicked: func() { dlg.Cancel() }},
+		},
+	}
+	if _, err := window.Run(owner); err != nil {
+		walk.MsgBox(owner, "Changelog", err.Error(), walk.MsgBoxIconError)
+	}
 }

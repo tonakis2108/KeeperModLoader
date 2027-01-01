@@ -1,0 +1,160 @@
+[
+  {
+    "version": "0.9.4",
+    "title": "Changelog in Settings",
+    "changes": [
+      "Open Settings → Changelog to see what changed in each version, even when you’re offline.",
+      "After an update, the new release notes open once. Return here anytime to read them again.",
+      "In the Nexus edition, choose a local image in Mod details → Thumbnail. Previously cached images still work.",
+      "Optional Ko-fi and Buy Me a Coffee buttons are available in the left sidebar."
+    ]
+  },
+  {
+    "version": "0.9.3",
+    "title": "Manager updates and recovery",
+    "changes": [
+      "The manager now requests a visible restart after an update and waits for the new window to confirm startup.",
+      "Settings shows the running program’s location and its last update result.",
+      "If the new manager exits before startup completes, the updater tries to restore the previous files. If startup stalls, it keeps the backup."
+    ]
+  },
+  {
+    "version": "0.9.2",
+    "title": "More mod archives supported",
+    "changes": [
+      "Install plugins packaged with instructions, images and checksum lists such as sha256sums.",
+      "The importer checks supported file hashes and keeps the author’s documentation separate from plugin files."
+    ]
+  },
+  {
+    "version": "0.9.1",
+    "title": "Startup repair and Nexus thumbnails",
+    "changes": [
+      "Added support for both 32-bit and 64-bit game builds on 64-bit Windows.",
+      "Activity shows startup diagnostics. Repair startup can replace a recognized mismatched startup DLL after making a backup.",
+      "The testing build introduced Nexus thumbnails and a local image cache."
+    ]
+  },
+  {
+    "version": "0.9.0",
+    "title": "New desktop interface",
+    "changes": [
+      "Browse mods in a list or grid with search, filters, sorting, individual switches and a details panel.",
+      "Drop a mod file into the manager to install it. Activity, Backups, Tools and Settings now share one window."
+    ]
+  },
+  {
+    "version": "0.8.1",
+    "title": "One installer for ZIP, RAR and DLL files",
+    "changes": [
+      "Choose native mods and BepInEx 5 plugins in the same file picker. It also accepts standalone plugin DLLs and unencrypted, single-volume RAR archives.",
+      "Review the detected plugin before installation. The manager can enable the bundled BepInEx runtime on first use."
+    ]
+  },
+  {
+    "version": "0.8.0",
+    "title": "Optional BepInEx 5 support",
+    "changes": [
+      "Manage compatible BepInEx 5 plugins alongside native KeeperLoader mods.",
+      "Enable or repair compatibility while keeping installed plugins and settings. Existing native mods retain the same API."
+    ]
+  },
+  {
+    "version": "0.7.5",
+    "title": "Native mod loading restored",
+    "changes": [
+      "Fixed compatibility with Graveyard Keeper’s Unity runtime and delayed startup until the game began processing frames."
+    ]
+  },
+  {
+    "version": "0.7.4",
+    "title": "Updates across versions",
+    "changes": [
+      "The updater now checks the bundled runtime against the incoming release version."
+    ]
+  },
+  {
+    "version": "0.7.3",
+    "title": "Support for older Unity versions",
+    "changes": [
+      "Removed a dependency on newer Unity scene features that could prevent startup in Graveyard Keeper."
+    ]
+  },
+  {
+    "version": "0.7.2",
+    "title": "Game selection and legacy mods",
+    "changes": [
+      "Fixed selection of the highlighted game and improved support for converted, precompiled legacy mod packages."
+    ]
+  },
+  {
+    "version": "0.7.1",
+    "title": "Offline installation",
+    "changes": [
+      "The Windows manager now includes a precompiled runtime for offline installation."
+    ]
+  },
+  {
+    "version": "0.7.0",
+    "title": "Dedicated Graveyard Keeper runtime",
+    "changes": [
+      "Added a precompiled manual installation package for Graveyard Keeper without a manager executable or on-device compiler."
+    ]
+  },
+  {
+    "version": "0.6.2",
+    "title": "Native mod focus",
+    "changes": [
+      "Removed the experimental external plugin loader introduced in 0.6.0."
+    ]
+  },
+  {
+    "version": "0.6.1",
+    "title": "Launch through Steam",
+    "changes": [
+      "Launch detected games through Steam using their Steam App ID."
+    ]
+  },
+  {
+    "version": "0.6.0",
+    "title": "Experimental plugin support",
+    "changes": [
+      "Introduced an experimental option for loading external plugins. It was removed in 0.6.2."
+    ]
+  },
+  {
+    "version": "0.5.3",
+    "title": "Reversible mod controls",
+    "changes": [
+      "Disable and re-enable mods while keeping their files and settings. Added safe mode for a single launch."
+    ]
+  },
+  {
+    "version": "0.5.2",
+    "title": "Windows file details",
+    "changes": [
+      "Added release and product information to the Windows executable."
+    ]
+  },
+  {
+    "version": "0.5.1",
+    "title": "Cleaner removal",
+    "changes": [
+      "Improved removal of KeeperLoader files and restoration of the previous game startup files."
+    ]
+  },
+  {
+    "version": "0.5.0",
+    "title": "Manager and mod updates",
+    "changes": [
+      "Added package updates for the manager and mods with backup and recovery support."
+    ]
+  },
+  {
+    "version": "0.4.1",
+    "title": "First documented alpha",
+    "changes": [
+      "Introduced the Windows manager and native mod loader for compatible Unity Mono games."
+    ]
+  }
+]

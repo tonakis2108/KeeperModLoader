@@ -12,7 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
+	"sync"
 	"time"
 
 	"github.com/lxn/walk"
@@ -87,6 +87,9 @@ func managerPackageChecksums(data string) (map[string]string, error) {
 		if err != nil {
 			return nil, fmt.Errorf("manager checksum path rejected: %w", err)
 		}
+		if _, exists := result[strings.ToLower(clean)]; exists {
+			return nil, fmt.Errorf("duplicate checksum for %s", clean)
+		}
 		result[strings.ToLower(clean)] = strings.ToLower(fields[0])
 	}
 	if _, ok := result[strings.ToLower(managerExecutableName)]; !ok {
@@ -100,7 +103,7 @@ func managerPackageChecksums(data string) (map[string]string, error) {
 	return result, nil
 }
 
-func stageManagerUpdate(packagePath string) (string, error) {
+func prepareManagerUpdate(packagePath, currentVersion, root string) (string, error) {
 	archive, err := zip.OpenReader(packagePath)
 	if err != nil {
 		return "", fmt.Errorf("select the KeeperLoader Windows artifact ZIP: %w", err)
@@ -123,15 +126,18 @@ func stageManagerUpdate(packagePath string) (string, error) {
 			return "", fmt.Errorf("manager update package contains duplicate path %q", name)
 		}
 		seen[key] = true
-		expanded += entry.UncompressedSize64
-		if expanded > 192*1024*1024 {
+		if entry.UncompressedSize64 > 192*1024*1024-expanded {
 			return "", errors.New("manager update package exceeds the 192 MB expanded-size limit")
 		}
+		expanded += entry.UncompressedSize64
 		if entry.Mode()&os.ModeSymlink != 0 {
 			return "", fmt.Errorf("manager update package contains symbolic link %q", name)
 		}
 		if entry.FileInfo().IsDir() {
 			continue
+		}
+		if !managedUpdatePath(name) {
+			return "", fmt.Errorf("unexpected manager file %q", name)
 		}
 		entries[key] = entry
 		switch {
@@ -155,18 +161,18 @@ func stageManagerUpdate(packagePath string) (string, error) {
 	if err != nil {
 		return "", errors.New("manager update package VERSION is invalid")
 	}
-	parsedCurrent, _ := parseVersion(loaderVersion)
+	parsedCurrent, _ := parseVersion(currentVersion)
 	comparison := compareVersion(parsedNew, parsedCurrent)
 	if comparison < 0 {
-		return "", fmt.Errorf("manager update package is version %s; a version newer than %s is required", newVersion, loaderVersion)
+		return "", fmt.Errorf("manager update package is version %s; a version newer than %s is required", newVersion, currentVersion)
 	}
 	if comparison == 0 {
 		currentPayload, payloadErr := runtimePayloadRoot()
 		if payloadErr == nil {
-			payloadErr = validateRuntimePayload(currentPayload)
+			payloadErr = validateRuntimePayloadForVersion(currentPayload, currentVersion)
 		}
 		if payloadErr == nil {
-			return "", fmt.Errorf("KeeperLoader Manager %s and its runtime payload are already installed", loaderVersion)
+			return "", fmt.Errorf("KeeperLoader Manager %s and its runtime payload are already installed", currentVersion)
 		}
 	}
 	checksumText, err := readZipText(checksumEntry, 64*1024)
@@ -190,17 +196,21 @@ func stageManagerUpdate(packagePath string) (string, error) {
 			return "", fmt.Errorf("manager update package checksum references missing file %q", key)
 		}
 	}
-	root := os.Getenv("LOCALAPPDATA")
-	if root == "" {
-		root = os.TempDir()
+	if err = os.MkdirAll(root, 0700); err != nil {
+		return "", err
 	}
-	updateDirectory := filepath.Join(root, "KeeperLoader", "updates", newVersion+"-"+timestamp())
-	if err = os.MkdirAll(updateDirectory, 0755); err != nil {
+	updateDirectory, err := os.MkdirTemp(root, newVersion+"-")
+	if err != nil {
+		return "", err
+	}
+	if err = extractZipFile(checksumEntry, filepath.Join(updateDirectory, managerChecksumsName), 64*1024); err != nil {
+		_ = os.RemoveAll(updateDirectory)
 		return "", err
 	}
 	for key, digest := range expectedDigests {
 		entry := entries[key]
-		destination := filepath.Join(updateDirectory, filepath.FromSlash(key))
+		clean, _ := normalizedArchivePath(entry.Name)
+		destination := filepath.Join(updateDirectory, filepath.FromSlash(clean))
 		if err = extractZipFile(entry, destination, 64*1024*1024); err != nil {
 			_ = os.RemoveAll(updateDirectory)
 			return "", err
@@ -211,21 +221,34 @@ func stageManagerUpdate(packagePath string) (string, error) {
 			return "", fmt.Errorf("manager update file failed its SHA-256 integrity check: %s", key)
 		}
 	}
-	stagedExecutable := filepath.Join(updateDirectory, managerExecutableName)
+
 	if err = validateRuntimePayloadForVersion(filepath.Join(updateDirectory, runtimePayloadDirectory), newVersion); err != nil {
 		_ = os.RemoveAll(updateDirectory)
 		return "", fmt.Errorf("manager update runtime rejected: %w", err)
 	}
+	return updateDirectory, nil
+}
+
+func stageManagerUpdate(packagePath string) (string, error) {
 	currentExecutable, err := os.Executable()
 	if err != nil {
-		_ = os.RemoveAll(updateDirectory)
 		return "", err
 	}
+	if !strings.EqualFold(filepath.Base(currentExecutable), managerExecutableName) {
+		return "", errors.New("restore the manager's original filename before updating")
+	}
+	updateDirectory, err := prepareManagerUpdate(packagePath, loaderVersion, managerUpdatesDir())
+	if err != nil {
+		return "", err
+	}
+	newVersion, _, _ := strings.Cut(filepath.Base(updateDirectory), "-")
+	stagedExecutable := filepath.Join(updateDirectory, managerExecutableName)
 	command := exec.Command(stagedExecutable, "--apply-update", currentExecutable, strconv.Itoa(os.Getpid()), updateDirectory)
 	command.Dir = updateDirectory
-	command.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	recordUpdate(currentExecutable, "Waiting for Manager v"+loaderVersion+" to close for update to v"+newVersion+".")
 	if err = command.Start(); err != nil {
 		_ = os.RemoveAll(updateDirectory)
+		recordUpdate(currentExecutable, "Update failed. "+err.Error())
 		return "", fmt.Errorf("could not start the verified update: %w", err)
 	}
 	return newVersion, nil
@@ -233,8 +256,11 @@ func stageManagerUpdate(packagePath string) (string, error) {
 
 func waitForPID(pid uint32, timeout time.Duration) error {
 	handle, err := windows.OpenProcess(windows.SYNCHRONIZE, false, pid)
-	if err != nil {
+	if errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
 		return nil
+	}
+	if err != nil {
+		return err
 	}
 	defer windows.CloseHandle(handle)
 	milliseconds := uint32(timeout / time.Millisecond)
@@ -248,115 +274,85 @@ func waitForPID(pid uint32, timeout time.Duration) error {
 	return nil
 }
 
-func applyManagerUpdate(target string, previousPID uint32, updateDirectory string) error {
-	if err := waitForPID(previousPID, 2*time.Minute); err != nil {
-		return err
-	}
+func applyManagerUpdate(target string, previousPID uint32, stage string) error {
 	self, err := os.Executable()
 	if err != nil {
 		return err
 	}
-	target = filepath.Clean(target)
-	if !fileExists(target) {
-		return errors.New("the existing manager executable was not found")
+	if previousPID == 0 || !validManagerStage(stage, target) || !strings.EqualFold(self, filepath.Join(stage, managerExecutableName)) {
+		return errors.New("invalid manager update location")
 	}
-	newTarget := target + ".new"
-	previousTarget := target + ".previous"
-	targetRuntime := filepath.Join(filepath.Dir(target), runtimePayloadDirectory)
-	newRuntime := targetRuntime + ".new"
-	previousRuntime := targetRuntime + ".previous"
-	_ = os.Remove(newTarget)
-	_ = os.Remove(previousTarget)
-	_ = os.RemoveAll(newRuntime)
-	_ = os.RemoveAll(previousRuntime)
-	if err = copyDirectory(filepath.Join(updateDirectory, runtimePayloadDirectory), newRuntime); err != nil {
+	if err = waitForPID(previousPID, 2*time.Minute); err != nil {
 		return err
 	}
-	if err = copyFile(self, newTarget); err != nil {
-		_ = os.RemoveAll(newRuntime)
-		return err
-	}
-	if dirExists(targetRuntime) {
-		if err = os.Rename(targetRuntime, previousRuntime); err != nil {
-			_ = os.Remove(newTarget)
-			_ = os.RemoveAll(newRuntime)
+	return replaceManagerFiles(stage, target, loaderVersion, func() error {
+		cmd := exec.Command(target, "--update-complete", stage, strconv.Itoa(os.Getpid()))
+		cmd.Dir = filepath.Dir(target)
+		if err := cmd.Start(); err != nil {
 			return err
 		}
-	}
-	if err = os.Rename(newRuntime, targetRuntime); err != nil {
-		if dirExists(previousRuntime) {
-			_ = os.Rename(previousRuntime, targetRuntime)
+		done := make(chan error, 1)
+		go func() { done <- cmd.Wait() }()
+		return waitForManagerReady(stage, done, 60*time.Second)
+	})
+}
+
+var managerStartOnce sync.Once
+
+func confirmManagerStart() (message string) {
+	managerStartOnce.Do(func() {
+		if len(os.Args) != 4 || os.Args[1] != "--update-complete" {
+			return
 		}
-		_ = os.Remove(newTarget)
-		return err
-	}
-	if err = os.Rename(target, previousTarget); err != nil {
-		_ = os.RemoveAll(targetRuntime)
-		if dirExists(previousRuntime) {
-			_ = os.Rename(previousRuntime, targetRuntime)
+		stage := filepath.Clean(os.Args[2])
+		pid, err := strconv.ParseUint(os.Args[3], 10, 32)
+		if err != nil || pid == 0 {
+			return
 		}
-		_ = os.Remove(newTarget)
-		return err
-	}
-	if err = os.Rename(newTarget, target); err != nil {
-		_ = os.Rename(previousTarget, target)
-		_ = os.RemoveAll(targetRuntime)
-		if dirExists(previousRuntime) {
-			_ = os.Rename(previousRuntime, targetRuntime)
+		target, err := os.Executable()
+		if err != nil || !validManagerStage(stage, target) {
+			return
 		}
-		_ = os.Remove(newTarget)
-		return err
-	}
-	command := exec.Command(target, "--update-complete", updateDirectory, strconv.Itoa(os.Getpid()))
-	command.Dir = filepath.Dir(target)
-	command.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	if err = command.Start(); err != nil {
-		_ = os.Remove(target)
-		_ = os.Rename(previousTarget, target)
-		_ = os.RemoveAll(targetRuntime)
-		if dirExists(previousRuntime) {
-			_ = os.Rename(previousRuntime, targetRuntime)
+		installed, e1 := fileSHA256(target)
+		staged, e2 := fileSHA256(filepath.Join(stage, managerExecutableName))
+		if e1 != nil || e2 != nil || installed != staged {
+			return
 		}
-		return err
-	}
-	return nil
+		if err = writeAtomic(filepath.Join(stage, readyFile), []byte(loaderVersion), 0600); err != nil {
+			message = "Could not confirm the manager restart. " + err.Error()
+			return
+		}
+		message = "Manager v" + loaderVersion + " updated and restarted successfully."
+		recordUpdate(target, message)
+		go func() {
+			if waitForPID(uint32(pid), 90*time.Second) == nil {
+				_ = os.RemoveAll(stage)
+			}
+		}()
+	})
+	return
 }
 
 func handleManagerUpdateMode() bool {
-	if len(os.Args) < 2 {
+	if len(os.Args) < 2 || os.Args[1] != "--apply-update" {
 		return false
 	}
-	switch os.Args[1] {
-	case "--apply-update":
-		if len(os.Args) != 5 {
-			walk.MsgBox(nil, "KeeperLoader update failed", "Invalid update arguments.", walk.MsgBoxIconError)
-			return true
-		}
-		pid, err := strconv.ParseUint(os.Args[3], 10, 32)
-		if err == nil {
-			err = applyManagerUpdate(os.Args[2], uint32(pid), os.Args[4])
-		}
-		if err != nil {
-			walk.MsgBox(nil, "KeeperLoader update failed", err.Error(), walk.MsgBoxIconError)
-		}
+	if len(os.Args) != 5 {
+		walk.MsgBox(nil, "KeeperLoader update failed", "Invalid update arguments.", walk.MsgBoxIconError)
 		return true
-	case "--update-complete":
-		if len(os.Args) == 4 {
-			updateDirectory := filepath.Clean(os.Args[2])
-			helperPID, parseErr := strconv.ParseUint(os.Args[3], 10, 32)
-			if parseErr == nil {
-				go func() {
-					_ = waitForPID(uint32(helperPID), 30*time.Second)
-					if current, executableErr := os.Executable(); executableErr == nil {
-						_ = os.Remove(current + ".previous")
-						_ = os.RemoveAll(filepath.Join(filepath.Dir(current), runtimePayloadDirectory) + ".previous")
-					}
-					_ = os.RemoveAll(updateDirectory)
-				}()
-			}
-		}
-		return false
-	default:
-		return false
 	}
+	target := filepath.Clean(os.Args[2])
+	pid, err := strconv.ParseUint(os.Args[3], 10, 32)
+	if err == nil {
+		err = applyManagerUpdate(target, uint32(pid), filepath.Clean(os.Args[4]))
+	}
+	if err != nil {
+		title := "KeeperLoader update failed"
+		if errors.Is(err, errRestartPending) {
+			title = "KeeperLoader restart unconfirmed"
+		}
+		recordUpdate(target, title+". "+err.Error())
+		walk.MsgBox(nil, title, err.Error(), walk.MsgBoxIconError)
+	}
+	return true
 }

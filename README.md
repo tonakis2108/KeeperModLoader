@@ -23,12 +23,11 @@ These three native mods by tonakis2108 are available separately.
 - [Minimap](https://www.nexusmods.com/graveyardkeeper/mods/169) follows your position and shows optional resource markers.
 - [Stackable Heavies](https://www.nexusmods.com/graveyardkeeper/mods/170) lets you carry stacks of matching logs, stone, marble or ore.
 
-## Source and releases
+## Source and builds
 
-| Version | Available here |
-| --- | --- |
-| 0.9.4 Preview | [Player guide and verified Nexus archive checksum](docs/0.9.4/README.md#package-verification). The matching source has not yet been published in this repository. |
-| 0.7.5 Alpha | The current source on `main`, [original build and setup notes](https://github.com/tonakis2108/KeeperModLoader/blob/v0.7.5/README.md) and [GitHub release](https://github.com/tonakis2108/KeeperModLoader/releases/tag/v0.7.5). |
+The Windows manager uses Go 1.26.12 and Wails. See the [Windows build workflow](.github/workflows/build.yml) for the runtime, compatibility layer, tests, resource generation and packaging steps. Start with **go test ./...** and **go vet ./...** on Windows. The source tree includes the local thumbnail implementation for the Nexus edition. The release download is the original Nexus package. A rebuild from this tree can produce a different binary.
+
+[Release history](changelog.json) · [Compatibility notes](COMPATIBILITY.md) · [Earlier GitHub releases](https://github.com/tonakis2108/KeeperModLoader/releases)
 
 ## Mod development and licensing
 

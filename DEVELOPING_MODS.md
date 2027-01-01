@@ -47,7 +47,7 @@ Place the compiled DLL in its own directory:
 
 For distribution, do not ask players to copy that directory manually. Put the compiled DLL and private dependencies in a clean folder. Open **Manage mods...** in `KeeperLoader-Manager.exe`, choose **Build Mod ZIP...**, and enter the package metadata. The manager creates the manifest and hashes each payload file.
 
-Players install the resulting ZIP through **Install Mod ZIP...**. KeeperLoader verifies its manifest and every file hash, stages installation, and backs up an older version with the same mod ID.
+Players install the resulting ZIP through **Install Mod...**. KeeperLoader verifies its manifest and every file hash, stages installation, and backs up an older version with the same mod ID.
 
 ## Converting source-only packages from KeeperLoader 0.6.x
 
@@ -60,11 +60,11 @@ Early KeeperLoader packages could contain C# source and a `build` section instea
   -OutputPackage .\MyMod-precompiled.zip
 ```
 
-The converter validates the old manifest and file hashes, compiles against the checked-in KeeperLoader API and the selected game's Unity assemblies, adds the output DLL to the verified file list, and writes a new installable ZIP. Compilation happens only on the publisher's build computer. Players keep using **Update selected from ZIP...** normally, including when updating an installed mod that was originally built by an older KeeperLoader version.
+The converter validates the old manifest and file hashes, compiles against the checked-in KeeperLoader API and the selected game's Unity assemblies, adds the output DLL to the verified file list, and writes a new installable ZIP. Compilation happens only on the publisher's build computer. Players keep using **Update selected...** normally, including when updating an installed mod that was originally built by an older KeeperLoader version.
 
 The converted package retains the legacy source for transparency but removes the obsolete `build` instruction after adding the compiled DLL. Its output therefore installs through the already released v0.7.2 manager. Future managers also accept independently produced transitional packages that retain `build` metadata, but only when the exact output DLL named by `build.output` is present and SHA-256 hashed in the manifest.
 
-For the dedicated **Update selected from ZIP...** workflow, keep the mod ID unchanged and increase the numeric version. The manager rejects ID changes, equal versions, and downgrades. Mod settings should remain in `KeeperContext.ConfigDirectory` and persistent data in `KeeperContext.StateDirectory`; those locations are preserved across updates and rollback.
+For the dedicated **Update selected...** workflow, keep the mod ID unchanged and increase the numeric version. The manager rejects ID changes, equal versions, and downgrades. Mod settings should remain in `KeeperContext.ConfigDirectory` and persistent data in `KeeperContext.StateDirectory`; those locations are preserved across updates and rollback.
 
 Users can disable a mod through the manager without uninstalling it. KeeperLoader skips the disabled mod's assemblies and preserves its package files, configuration, state, and backups. A disabled mod receives no lifecycle callbacks until the user enables it and starts the game again.
 

@@ -1,1 +1,1 @@
-c68adb080b7079142a0a5fc5dd26c914f32325244599eabedd2ee3728e41391e  KeeperLoader-Manager.exe
+4285fc8d46aa4dcf61bf6f304fac5860a23980af1be7c231717e24d1febaa55b  KeeperLoader-Manager-Windows-x64-v0.9.4-Nexus.zip

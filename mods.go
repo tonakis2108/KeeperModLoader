@@ -54,6 +54,11 @@ func (m *InstalledMod) String() string {
 	kind := ""
 	if m.Mode == legacyExternalPluginMode {
 		kind = "  [Legacy external: Inactive]"
+	} else if m.Mode == bepMode {
+		kind = "  [BepInEx 5]"
+		if m.Status == "Compatibility inactive" { status = "Compatibility inactive" }
+	} else {
+		kind = "  [KeeperLoader]"
 	}
 	return fmt.Sprintf("[%s]%s  %s  |  %s  |  %s", status, kind, m.Name, m.Version, m.ID)
 }
@@ -84,7 +89,7 @@ func installedMods(game *GameInfo) ([]*InstalledMod, error) {
 	modsRoot := filepath.Join(game.GameDirectory, "KeeperLoader", "mods")
 	entries, err := os.ReadDir(modsRoot)
 	if os.IsNotExist(err) {
-		return nil, nil
+		return installedBepPlugins(game)
 	}
 	if err != nil {
 		return nil, err
@@ -119,6 +124,9 @@ func installedMods(game *GameInfo) ([]*InstalledMod, error) {
 		}
 		result = append(result, mod)
 	}
+	external, err := installedBepPlugins(game)
+	if err != nil { return nil, err }
+	result = append(result, external...)
 	sort.Slice(result, func(i, j int) bool { return strings.ToLower(result[i].Name) < strings.ToLower(result[j].Name) })
 	return result, nil
 }
@@ -135,6 +143,12 @@ func normalizedArchivePath(name string) (string, error) {
 		if part == ".." || part == "." || part == "" {
 			return "", fmt.Errorf("unsafe archive path %q", name)
 		}
+		base := strings.ToUpper(strings.SplitN(part, ".", 2)[0])
+		if strings.TrimRight(part, " .") != part || strings.ContainsAny(part, "<>\"|?*\x00") ||
+			base == "CON" || base == "PRN" || base == "AUX" || base == "NUL" ||
+			(len(base)==4 && (strings.HasPrefix(base,"COM") || strings.HasPrefix(base,"LPT")) && base[3]>='0' && base[3]<='9') {
+			return "", fmt.Errorf("unsafe Windows archive path %q", name)
+		}
 	}
 	return strings.Join(parts, "/"), nil
 }
@@ -150,8 +164,17 @@ func extractVerifiedArchive(zipPath, destination string) (map[string]string, err
 	}
 	seen := map[string]bool{}
 	files := map[string]string{}
+	type archiveEntry struct {
+		entry *zip.File
+		name string
+		key string
+		directory bool
+	}
+	var entries []archiveEntry
+	pathTypes := map[string]bool{}
 	var expanded uint64
 	for _, entry := range archive.File {
+		if entry.Mode()&os.ModeSymlink != 0 { return nil, errors.New("mod package rejected: symbolic links are not allowed") }
 		name, pathErr := normalizedArchivePath(entry.Name)
 		if pathErr != nil {
 			return nil, fmt.Errorf("mod package rejected: %w", pathErr)
@@ -161,13 +184,38 @@ func extractVerifiedArchive(zipPath, destination string) (map[string]string, err
 			return nil, fmt.Errorf("mod package rejected: duplicate archive path %q", name)
 		}
 		seen[key] = true
+		if entry.UncompressedSize64 > 256*1024*1024 { return nil, errors.New("mod package rejected: entry exceeds 256 MB") }
 		expanded += entry.UncompressedSize64
 		if expanded > 256*1024*1024 {
 			return nil, errors.New("mod package rejected: expanded content exceeds 256 MB")
 		}
-		if entry.FileInfo().IsDir() {
+		// Some Windows ZIP writers use backslashes and omit DOS/Unix
+		// directory attributes. Go's ZIP FileInfo then reports the folder
+		// as a file. Recognize its original trailing separator explicitly.
+		directory := entry.FileInfo().IsDir() || strings.HasSuffix(entry.Name, "/") || strings.HasSuffix(entry.Name, `\`)
+		if directory && entry.UncompressedSize64 != 0 {
+			return nil, fmt.Errorf("mod package rejected: directory entry contains data %q", name)
+		}
+		entries = append(entries, archiveEntry{entry: entry, name: name, key: key, directory: directory})
+		pathTypes[key] = directory
+	}
+	// Reject file/folder collisions before writing any archive content.
+	for _, item := range entries {
+		parent := item.key
+		for {
+			separator := strings.LastIndex(parent, "/")
+			if separator < 0 { break }
+			parent = parent[:separator]
+			if directory, exists := pathTypes[parent]; exists && !directory {
+				return nil, fmt.Errorf("mod package rejected: file %q is also used as a directory", parent)
+			}
+		}
+	}
+	for _, item := range entries {
+		if item.directory {
 			continue
 		}
+		entry, name, key := item.entry, item.name, item.key
 		output := filepath.Join(destination, filepath.FromSlash(name))
 		absoluteDestination, _ := filepath.Abs(destination)
 		absoluteOutput, _ := filepath.Abs(output)
@@ -186,7 +234,8 @@ func extractVerifiedArchive(zipPath, destination string) (map[string]string, err
 			input.Close()
 			return nil, createErr
 		}
-		_, copyErr := io.Copy(out, io.LimitReader(input, int64(entry.UncompressedSize64)+1))
+		written, copyErr := io.Copy(out, io.LimitReader(input, int64(entry.UncompressedSize64)+1))
+		if copyErr == nil && uint64(written) != entry.UncompressedSize64 { copyErr = errors.New("archive size mismatch") }
 		input.Close()
 		closeErr := out.Close()
 		if copyErr != nil {
@@ -223,43 +272,18 @@ type modInstallOptions struct {
 	RequireNewer   bool
 }
 
-func installModPackage(game *GameInfo, zipPath string) (*InstalledMod, string, error) {
-	return installModPackageWithOptions(game, zipPath, modInstallOptions{})
+func installModPackage(game *GameInfo, path string) (*InstalledMod, string, error) {
+	return importMod(game, path, nil, nil)
 }
 
-func updateModPackage(game *GameInfo, current *InstalledMod, zipPath string) (*InstalledMod, string, error) {
-	if current == nil || !modIDPattern.MatchString(current.ID) {
+func updateModPackage(game *GameInfo, current *InstalledMod, path string) (*InstalledMod, string, error) {
+	if current == nil {
 		return nil, "", errors.New("select a valid installed mod first")
 	}
-	if strings.EqualFold(current.Mode, legacyExternalPluginMode) {
-		return nil, "", errors.New("external plugin support was removed; uninstall this inactive legacy package")
-	}
-	return installModPackageWithOptions(game, zipPath, modInstallOptions{
-		ExpectedID: current.ID, CurrentVersion: current.Version, RequireNewer: true,
-	})
+	return importMod(game, path, current, nil)
 }
 
-func installModPackageWithOptions(game *GameInfo, zipPath string, options modInstallOptions) (*InstalledMod, string, error) {
-	if err := assertGameStopped(game); err != nil {
-		return nil, "", err
-	}
-	installedLoaderVersion, err := validateGameRecord(game)
-	if err != nil {
-		return nil, "", err
-	}
-	temporary, err := os.MkdirTemp("", "KeeperMod-")
-	if err != nil {
-		return nil, "", err
-	}
-	defer os.RemoveAll(temporary)
-	extractRoot := filepath.Join(temporary, "payload")
-	if err = os.MkdirAll(extractRoot, 0755); err != nil {
-		return nil, "", err
-	}
-	archiveFiles, err := extractVerifiedArchive(zipPath, extractRoot)
-	if err != nil {
-		return nil, "", err
-	}
+func installNativePayload(game *GameInfo, extractRoot string, archiveFiles map[string]string, installedLoaderVersion [4]int, options modInstallOptions) (*InstalledMod, string, error) {
 	manifestPath, ok := archiveFiles["keepermod.json"]
 	if !ok {
 		return nil, "", errors.New("mod package rejected: keepermod.json is missing from the ZIP root")
@@ -275,6 +299,9 @@ func installModPackageWithOptions(game *GameInfo, zipPath string, options modIns
 	if !modIDPattern.MatchString(manifest.ID) {
 		return nil, "", errors.New("mod package rejected: manifest id is invalid")
 	}
+	if manifest.ID == "." || manifest.ID == ".." {
+		return nil, "", errors.New("mod package rejected: unsafe mod identity")
+	}
 	if strings.TrimSpace(manifest.Name) == "" {
 		return nil, "", errors.New("mod package rejected: manifest name is required")
 	}
@@ -288,6 +315,15 @@ func installModPackageWithOptions(game *GameInfo, zipPath string, options modIns
 		return nil, "", errors.New("mod package rejected: entryMode must be omitted or native")
 	}
 	manifest.EntryMode = "native"
+	plugins, scanErr := installedBepPlugins(game)
+	if scanErr != nil {
+		return nil, "", scanErr
+	}
+	for _, plugin := range plugins {
+		if strings.EqualFold(plugin.ID, manifest.ID) {
+			return nil, "", errors.New("this mod ID is already registered as a BepInEx plugin")
+		}
+	}
 	if options.ExpectedID != "" && !strings.EqualFold(manifest.ID, options.ExpectedID) {
 		return nil, "", fmt.Errorf("mod update rejected: selected mod is %s but the package contains %s", options.ExpectedID, manifest.ID)
 	}
@@ -295,7 +331,7 @@ func installModPackageWithOptions(game *GameInfo, zipPath string, options modIns
 		currentVersion, currentErr := parseVersion(options.CurrentVersion)
 		newVersion, newErr := parseVersion(manifest.Version)
 		if currentErr != nil {
-			return nil, "", errors.New("mod update rejected: the installed version is unknown; use Install Mod ZIP for a deliberate replacement")
+			return nil, "", errors.New("mod update rejected: the installed version is unknown; use Install Mod for a deliberate replacement")
 		}
 		if newErr != nil || compareVersion(newVersion, currentVersion) <= 0 {
 			return nil, "", fmt.Errorf("mod update rejected: version %s must be newer than installed version %s", manifest.Version, options.CurrentVersion)
@@ -370,7 +406,7 @@ func installModPackageWithOptions(game *GameInfo, zipPath string, options modIns
 	}
 	if !hasDLL {
 		if manifest.Build != nil {
-			return nil, "", errors.New("legacy source-only package detected: this ZIP has no compiled DLL. KeeperLoader no longer runs a compiler on players' PCs. Download or create the precompiled release of this mod; its mod ID and source code do not need to change")
+			return nil, "", errors.New("legacy source-only package detected: this package has no compiled DLL. KeeperLoader no longer runs a compiler on players' PCs. Download or create the precompiled release of this mod; its mod ID and source code do not need to change")
 		}
 		return nil, "", errors.New("mod package rejected: package contains no precompiled DLL")
 	}
@@ -395,7 +431,7 @@ func installModPackageWithOptions(game *GameInfo, zipPath string, options modIns
 		}
 	}
 	if len(archiveFiles)-1 != len(declared) {
-		return nil, "", errors.New("mod package rejected: ZIP contains undeclared payload files")
+		return nil, "", errors.New("mod package rejected: package contains undeclared payload files")
 	}
 	for key := range archiveFiles {
 		if key == "keepermod.json" {
@@ -404,6 +440,34 @@ func installModPackageWithOptions(game *GameInfo, zipPath string, options modIns
 		if _, present := declared[key]; !present {
 			return nil, "", fmt.Errorf("mod package rejected: undeclared file %q is present", key)
 		}
+	}
+	// Preserve legacy native manifests/API. For real PE DLLs, also prevent
+	// BepInEx entry points being smuggled through a native manifest.
+	for key, path := range archiveFiles {
+		if !strings.HasSuffix(key, ".dll") {
+			continue
+		}
+		file, openErr := os.Open(path)
+		if openErr != nil {
+			return nil, "", openErr
+		}
+		var magic [2]byte
+		_, _ = file.Read(magic[:])
+		file.Close()
+		if string(magic[:]) != "MZ" {
+			continue
+		}
+		inspection, inspectErr := inspectPackage(extractRoot)
+		if inspectErr != nil {
+			return nil, "", inspectErr
+		}
+		if len(inspection.Plugins) > 0 {
+			return nil, "", errors.New("mixed package rejected: a KeeperLoader manifest cannot contain BepInEx entry points")
+		}
+		if err := checkNativeCompatibility(game, inspection); err != nil {
+			return nil, "", err
+		}
+		break
 	}
 
 	loader := filepath.Join(game.GameDirectory, "KeeperLoader")
@@ -468,6 +532,7 @@ func installModPackageWithOptions(game *GameInfo, zipPath string, options modIns
 	return &InstalledMod{ID: manifest.ID, Name: manifest.Name, Version: manifest.Version, Path: target, Enabled: !keepDisabled, Mode: manifest.EntryMode}, backup, nil
 }
 
+
 func validateInstalledModPath(game *GameInfo, mod *InstalledMod) error {
 	if mod == nil || !modIDPattern.MatchString(mod.ID) || !dirExists(mod.Path) {
 		return errors.New("the selected mod is not installed")
@@ -480,6 +545,7 @@ func validateInstalledModPath(game *GameInfo, mod *InstalledMod) error {
 }
 
 func setModEnabled(game *GameInfo, mod *InstalledMod, enabled bool) (string, error) {
+	if mod != nil && mod.Mode == bepMode { return setBepEnabled(game, mod, enabled) }
 	if err := assertGameStopped(game); err != nil {
 		return "", err
 	}
@@ -491,6 +557,7 @@ func setModEnabled(game *GameInfo, mod *InstalledMod, enabled bool) (string, err
 	}
 	marker := filepath.Join(mod.Path, modDisabledMarker)
 	if enabled {
+		if err := checkInstalledNativeCompatibility(game, mod.Path); err != nil { return "", err }
 		if err := os.Remove(marker); err != nil && !os.IsNotExist(err) {
 			return "", err
 		}
@@ -506,6 +573,7 @@ func setModEnabled(game *GameInfo, mod *InstalledMod, enabled bool) (string, err
 }
 
 func uninstallMod(game *GameInfo, mod *InstalledMod) (string, error) {
+	if mod != nil && mod.Mode == bepMode { return uninstallBep(game, mod) }
 	if err := assertGameStopped(game); err != nil {
 		return "", err
 	}
@@ -535,7 +603,11 @@ func uninstallMod(game *GameInfo, mod *InstalledMod) (string, error) {
 		}
 		prefix := strings.ToLower(mod.ID) + "-"
 		for _, entry := range entries {
-			if strings.HasPrefix(strings.ToLower(entry.Name()), prefix) {
+			if entry.IsDir() && strings.HasPrefix(strings.ToLower(entry.Name()), prefix) {
+                // IDs can be prefixes of other IDs. A filename is insufficient evidence of ownership.
+                raw, readErr:=os.ReadFile(filepath.Join(backupRoot,entry.Name(),"keepermod.json"))
+                var owner ModManifest
+                if readErr!=nil || json.Unmarshal(raw,&owner)!=nil || !strings.EqualFold(owner.ID,mod.ID){continue}
 				if err := os.RemoveAll(filepath.Join(backupRoot, entry.Name())); err != nil {
 					return "", err
 				}
@@ -546,6 +618,7 @@ func uninstallMod(game *GameInfo, mod *InstalledMod) (string, error) {
 }
 
 func restorePreviousMod(game *GameInfo, current *InstalledMod) (*InstalledMod, string, error) {
+	if current != nil && current.Mode == bepMode { return restoreBep(game, current) }
 	if err := assertGameStopped(game); err != nil {
 		return nil, "", err
 	}
@@ -596,6 +669,9 @@ func restorePreviousMod(game *GameInfo, current *InstalledMod) (*InstalledMod, s
 	}
 	sort.Slice(candidates, func(i, j int) bool { return candidates[i].modified.After(candidates[j].modified) })
 	previous := candidates[0]
+	if !keepDisabled {
+		if err := checkInstalledNativeCompatibility(game, previous.path); err != nil { return nil, "", err }
+	}
 	previousMarker := filepath.Join(previous.path, modDisabledMarker)
 	if keepDisabled {
 		if err = writeAtomic(previousMarker, []byte("disabled_by_manager=true\r\n"), 0644); err != nil {
